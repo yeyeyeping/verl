@@ -108,7 +108,7 @@ async def ensure_async_iterator(iterable):
             yield item
 
 
-def dedup_image_tokens(prompt_ids: list[int], processor):
+def dedup_image_tokens(prompt_ids: list[int], processor, *, image_count: int | None = None) -> list[int]:
     """Deduplicate image tokens in prompt_ids, since vLLM will expand each image placeholder by image_data.
     For example,
     ```
@@ -122,6 +122,9 @@ def dedup_image_tokens(prompt_ids: list[int], processor):
     =>
     <|image|>
     ```
+
+    For M3, pass the number of images submitted to vLLM (zero for text-only prompts).
+    Callers without that count leave M3 inputs untouched.
     """
     match processor.__class__.__name__:
         case "Qwen2VLProcessor" | "Qwen2_5_VLProcessor" | "Qwen3VLProcessor":
@@ -131,17 +134,57 @@ def dedup_image_tokens(prompt_ids: list[int], processor):
             mask[1:] &= ~(is_value[1:] & is_value[:-1])
             return prompt_ids[mask].tolist()
         case "Gemma4Processor":
-            prompt_ids = np.array(prompt_ids)
-            is_image = prompt_ids == get_processor_token_id(processor, "image")
-            is_boi = prompt_ids == get_processor_token_id(processor, "boi")
-            is_eoi = prompt_ids == get_processor_token_id(processor, "eoi")
-            mask = np.ones(len(prompt_ids), dtype=bool)
-            mask[1:] &= ~(is_image[1:] & is_image[:-1])
-            mask[:-1] &= ~(is_boi[:-1] & is_image[1:])
-            mask[1:] &= ~(is_eoi[1:] & is_image[:-1])
-            return prompt_ids[mask].tolist()
+            return _dedup_image_blocks(
+                prompt_ids,
+                get_processor_token_id(processor, "image"),
+                get_processor_token_id(processor, "boi"),
+                get_processor_token_id(processor, "eoi"),
+            )
+        case "MiniMaxM3VLProcessor" | "MiniMaxVLProcessor" if image_count is not None:
+            image = get_processor_token_id(processor, "image")
+            tokens = _dedup_image_blocks(
+                prompt_ids,
+                image,
+                get_processor_token_id(processor, "vision_start"),
+                get_processor_token_id(processor, "vision_end"),
+                validate_blocks=True,
+            )
+            count = tokens.count(image)
+            if count != image_count:
+                raise ValueError(f"Prompt has {count} image placeholders but received {image_count} images")
+            return tokens
         case _:
             return prompt_ids
+
+
+def _dedup_image_blocks(
+    prompt_ids: list[int], image: int | None, start: int | None, end: int | None, *, validate_blocks: bool = False
+) -> list[int]:
+    tokens = np.asarray(prompt_ids)
+    is_image = tokens == image
+    is_start = tokens == start
+    is_end = tokens == end
+    collapsible = is_image
+
+    if validate_blocks:
+        if None in (image, start, end) or len({image, start, end}) != 3:
+            raise ValueError("Expected distinct image and vision boundary token IDs")
+        starts, ends = np.flatnonzero(is_start), np.flatnonzero(is_end)
+        if starts.size != ends.size:
+            raise ValueError("Unmatched vision boundaries in image prompt")
+        # Outside complete image blocks, each bare placeholder represents a separate image.
+        collapsible = np.zeros_like(is_image)
+        for left, right in zip(starts, ends, strict=True):
+            interior = slice(left + 1, right)
+            if right <= left + 1 or not is_image[interior].all():
+                raise ValueError(f"Vision block at token {left} is malformed or contains an expanded video")
+            collapsible[interior] = True
+
+    keep = np.ones(len(tokens), dtype=bool)
+    keep[1:] &= ~(collapsible[1:] & collapsible[:-1])
+    keep[:-1] &= ~(is_start[:-1] & is_image[1:])
+    keep[1:] &= ~(is_end[1:] & is_image[:-1])
+    return tokens[keep].tolist()
 
 
 def get_vision_placeholder_token_ids(processor) -> list[int]:

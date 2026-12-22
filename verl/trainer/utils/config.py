@@ -230,6 +230,13 @@ def validate_config(
     lora_rank = lora_config.get("rank", 0)
     if lora_rank <= 0:
         lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
+    if config.actor_rollout_ref.actor.strategy == "veomni" and (
+        lora_rank > 0 or config.actor_rollout_ref.model.get("lora_adapter_path") is not None
+    ):
+        if not lora_config.get("merge", False):
+            raise ValueError("VeOmni LoRA rollout requires actor_rollout_ref.model.lora.merge=True.")
+        if config.algorithm.get("use_kl_in_reward", False) or config.actor_rollout_ref.actor.use_kl_loss:
+            raise ValueError("VeOmni LoRA cannot disable adapters for reference log probabilities yet. Disable KL.")
     ce_backend = config.actor_rollout_ref.rollout.get("checkpoint_engine", {}).get("backend")
     if lora_rank > 0 and ce_backend == "sharded_p2p":
         raise NotImplementedError(

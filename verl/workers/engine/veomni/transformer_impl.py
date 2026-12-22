@@ -265,7 +265,11 @@ class VeOmniEngine(FSDPEngine):
 
         self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
-        self._is_lora = self.model_config.lora_rank > 0
+        self._is_lora = (
+            self.model_config.lora_rank > 0
+            or self.model_config.lora.get("rank", 0) > 0
+            or self.model_config.lora_adapter_path is not None
+        )
         # When VeOmni parallelizes with enable_fsdp_offload, FSDP2 uses CPUOffloadPolicy and
         # owns CPU<->accelerator placement. Manually calling model.to(device) then crashes
         # state_dict() with a DTensor storage device mismatch (see #5995 / #6604, which fixed
@@ -469,10 +473,11 @@ class VeOmniEngine(FSDPEngine):
         veomni_mixed_precision_config = MixedPrecisionConfig(enable=self.engine_config.mixed_precision)
 
         # Load base model with specified configuration and dtype
+        keep_frozen = self._is_lora and self.model_config.lora.get("preserve_frozen_dtype", False)
         module = build_foundation_model(
             config_path=self._get_model_config_path(),
             weights_path=self.model_config.local_path,
-            torch_dtype="float32" if veomni_mixed_precision_config.enable else "bfloat16",
+            torch_dtype="float32" if veomni_mixed_precision_config.enable and not keep_frozen else "bfloat16",
             attn_implementation=self.engine_config.attn_implementation,
             ops_implementation=ops_implementation,
             init_device=self.engine_config.init_device,
@@ -489,6 +494,18 @@ class VeOmniEngine(FSDPEngine):
         )
         log_gpu_memory_usage("After load base model", logger=logger)
 
+        parallel_kwargs = {}
+        basic_modules = self.engine_config.basic_modules
+        if self._is_lora:
+            from .utils.lora import build_veomni_lora
+
+            module, adapter_path = build_veomni_lora(module, self.model_config)
+            parallel_kwargs = dict(is_peft_model=True, adapter_path=adapter_path, preserve_frozen_dtype=keep_frozen)
+            # Scoped FSDP targets must still match after the native LoRA wrapper adds its prefix.
+            basic_modules = [
+                f"base_model.model.{target}" if "." in target else target for target in basic_modules or ()
+            ]
+
         self._maybe_apply_async_activation_offload(module)
 
         # Applies parallel strategies to the model.
@@ -502,7 +519,7 @@ class VeOmniEngine(FSDPEngine):
             low_precision_reduce_scatter_comm=self.engine_config.low_precision_reduce_scatter_comm,
             enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
             enable_fsdp_offload=self.engine_config.enable_fsdp_offload,
-            basic_modules=_get_veomni_fsdp_basic_modules(module, self.engine_config.basic_modules),
+            basic_modules=_get_veomni_fsdp_basic_modules(module, basic_modules),
             enable_reentrant=self.engine_config.enable_reentrant,
             enable_forward_prefetch=self.engine_config.forward_prefetch,
             broadcast_model_weights_from_rank0=self.engine_config.broadcast_model_weights_from_rank0,
@@ -510,6 +527,7 @@ class VeOmniEngine(FSDPEngine):
             fqn_to_index_mapping=load_safetensors_index(self.model_config.local_path),
             freeze_ple_embeddings=self.engine_config.freeze_ple_embeddings,
             frozen_ple_dtype=self.engine_config.frozen_ple_dtype,
+            **parallel_kwargs,
         )
         log_gpu_memory_usage("After parallelize model", logger=logger)
 
@@ -803,7 +821,7 @@ class VeOmniEngine(FSDPEngine):
                 if manual_offload and self._is_offload_param:
                     offload_veomni_model_to_cpu(self.module)
 
-        # TODO: support VeOmni LoRA
+        # VeOmni's full exporter folds the adapter into the streamed base weights.
         return _with_offload_back(), None
 
     def set_rollout_weight_quantizer(self, quantizer) -> None:
